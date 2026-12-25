@@ -29,6 +29,7 @@ PoC limitations:
   `TopKWeightAndReduceNoOP`.
 """
 
+import inspect
 from typing import Any, NamedTuple
 
 import torch
@@ -40,6 +41,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.v1.worker.ubatching import dbo_enabled
 
 MOONEP_DEFAULT_NUM_PREFETCH_SLOTS = 4
 MOONEP_DEFAULT_TOKEN_PADDING = 128
@@ -179,6 +181,23 @@ class MoonEPBufferPool:
         self._kwargs = {k: v for k, v in buffer_kwargs.items() if k != "S"}
         self.max_tokens_per_rank = max_tokens_per_rank
         self._buffers: dict[int, Any] = {}
+        self.supports_shard_views = False
+        self._active = False
+        self._stream: torch.cuda.Stream | None = None
+
+    def begin_step(self) -> None:
+        # Layers of the same shape share this pool. Even a copying dispatch
+        # would overwrite a shard borrowed by a previous layer.
+        if self._active:
+            raise RuntimeError("MoonEP buffer pool already has an unfinished step")
+        stream = torch.cuda.current_stream()
+        if self._stream is not None and self._stream != stream:
+            stream.wait_stream(self._stream)
+        self._stream = stream
+        self._active = True
+
+    def end_step(self) -> None:
+        self._active = False
 
     def capacity_for(self, num_tokens: int) -> int:
         if num_tokens >= self.max_tokens_per_rank:
@@ -194,6 +213,10 @@ class MoonEPBufferPool:
         buffer = self._buffers.get(capacity)
         if buffer is None:
             buffer = Buffer(S=capacity, **self._kwargs)
+            self.supports_shard_views = all(
+                "zero_copy" in inspect.signature(fn).parameters
+                for fn in (buffer.dispatch, buffer.combine)
+            )
             self._buffers[capacity] = buffer
         return capacity, buffer
 
@@ -201,6 +224,8 @@ class MoonEPBufferPool:
         for buffer in self._buffers.values():
             buffer.destroy()
         self._buffers.clear()
+        self._stream = None
+        self._active = False
 
 
 class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
@@ -220,6 +245,8 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         num_dispatchers: int,
         num_global_experts: int,
         weight_layout: MoonEPExpertWeightLayout | None = None,
+        *,
+        use_shard_views: bool = False,
     ):
         super().__init__()
         self.buffer_pool = buffer_pool
@@ -228,6 +255,8 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self.num_global_experts = num_global_experts
         self.weight_layout = weight_layout
         self._fused_experts: Any = None
+        self._use_shard_views = use_shard_views
+        self._shard: torch.Tensor | None = None
 
         # dispatch state consumed by finalize (and the expert runner)
         self._plan: Any = None
@@ -236,6 +265,11 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._buffer: Any = None  # the pool buffer used by the current step
 
     def post_init_setup(self, fused_experts: mk.FusedMoEExperts) -> None:
+        from vllm.model_executor.layers.fused_moe.experts.moonep_experts import (
+            MoonEPExperts,
+        )
+
+        self._use_shard_views &= isinstance(fused_experts, MoonEPExperts)
         # The [E+B] weight layout is attached to the experts by their
         # process_weights_after_loading hook (after this runs), so keep the
         # reference and resolve the layout lazily in prepare().
@@ -280,6 +314,27 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def supports_async(self) -> bool:
         return False
+
+    def allocate_fused_expert_output(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+        weight_and_reduce_impl: mk.TopKWeightAndReduce,
+    ) -> torch.Tensor | None:
+        # MoonEPExperts reads the input for gate and up before writing the
+        # down projection. The original activations are dead at that point.
+        shard = self._shard
+        if (
+            shard is not None
+            and isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP)
+            and shard.shape == shape
+            and shard.dtype == dtype
+            and shard.device == device
+            and shard.is_contiguous()
+        ):
+            return shard
+        return None
 
     @property
     def cu_seqlens(self) -> torch.Tensor:
@@ -372,32 +427,40 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             minlength=num_experts,
         ).to(dtype=torch.int32)
 
-        hidden_nvsh, route_weights_nvs, cu_seqlens, plan = self._buffer.dispatch(
-            a1,
-            topk_weights,
-            topk_ids,
-            tokens_per_expert,
+        borrow = (
+            self._use_shard_views
+            and self.buffer_pool.supports_shard_views
+            and torch.is_inference_mode_enabled()
+            and not dbo_enabled()
         )
+        weight_layout = self._resolve_weight_layout()
+        self.buffer_pool.begin_step()
+        try:
+            hidden_nvsh, route_weights_nvs, cu_seqlens, plan = self._buffer.dispatch(
+                a1,
+                topk_weights,
+                topk_ids,
+                tokens_per_expert,
+                **({"zero_copy": True} if borrow else {}),
+            )
+            self._buffer.prefetch_weight(
+                plan=plan,
+                full_gate_weight=weight_layout.full_gate_weight,
+                full_up_weight=weight_layout.full_up_weight,
+                full_down_weight=weight_layout.full_down_weight,
+            )
+            expert_num_tokens = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
+            expert_tokens_meta = mk.ExpertTokensMetadata(
+                expert_num_tokens=expert_num_tokens,
+                expert_num_tokens_cpu=None,
+            )
+        except Exception:
+            self.buffer_pool.end_step()
+            raise
+        # Both the hidden and route-weight views expire at combine.
+        self._shard = hidden_nvsh if borrow else None
         self._plan = plan
         self._cu_seqlens = cu_seqlens
-
-        weight_layout = self._resolve_weight_layout()
-        self._buffer.prefetch_weight(
-            plan=plan,
-            full_gate_weight=weight_layout.full_gate_weight,
-            full_up_weight=weight_layout.full_up_weight,
-            full_down_weight=weight_layout.full_down_weight,
-        )
-
-        # Segment sizes per [E+B] weight row. NOTE: this is per *row*, not
-        # per local expert, and NvS rows are expert-grouped rather than
-        # token-major — only MoonEP-aware expert implementations can consume
-        # this activation layout.
-        expert_num_tokens = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
-        expert_tokens_meta = mk.ExpertTokensMetadata(
-            expert_num_tokens=expert_num_tokens,
-            expert_num_tokens_cpu=None,
-        )
 
         # MoonEP has no post-dispatch per-token topk ids/weights; route
         # weights come back in NvS order.
@@ -415,15 +478,21 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # Route weights are applied in the expert compute and MoonEP's
         # combine performs the K-sum, so any weight/reduce work in finalize
         # means MoonEP was paired with the wrong kind of experts.
-        assert isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP), (
-            "MoonEP requires TopKWeightAndReduceNoOP, got "
-            f"{type(weight_and_reduce_impl).__name__}"
-        )
-        combined, _, _ = self._buffer.combine(
-            plan=self.plan,
-            hidden_nvsh=fused_expert_output,
-            route_weights_nvs=None,
-        )
-        output.copy_(combined[: self._num_tokens])
-        self._plan = None
-        self._cu_seqlens = None
+        plan = self.plan  # Only the layer owning the step can release it.
+        try:
+            assert isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP), (
+                "MoonEP requires TopKWeightAndReduceNoOP, got "
+                f"{type(weight_and_reduce_impl).__name__}"
+            )
+            combined, _, _ = self._buffer.combine(
+                plan=plan,
+                hidden_nvsh=fused_expert_output,
+                route_weights_nvs=None,
+                **({"zero_copy": True} if fused_expert_output is self._shard else {}),
+            )
+            output.copy_(combined[: self._num_tokens])
+        finally:
+            self._shard = None
+            self._plan = None
+            self._cu_seqlens = None
+            self.buffer_pool.end_step()
