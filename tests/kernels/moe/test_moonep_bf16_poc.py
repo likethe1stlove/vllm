@@ -12,6 +12,7 @@ Requires NVSwitch multicast capable GPUs.
 
 import dataclasses
 import types
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -227,6 +228,49 @@ def _no_quant_config():
     from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 
     return FusedMoEQuantConfig.make(quant_dtype=None)
+
+
+@pytest.mark.parametrize("local_tokens", [37, 129])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_moonep_rejects_shared_overflow(local_tokens: int, sharded: bool):
+    """Even a rank that fits must fail before collective buffer creation."""
+    from vllm.forward_context import (
+        DPMetadata,
+        ForwardContext,
+        override_forward_context,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.moonep import (
+        MoonEPBufferPool,
+        MoonEPPrepareAndFinalize,
+    )
+
+    sizes = [73, 257] if sharded else [37, 129]
+    dp = DPMetadata(torch.tensor(sizes, dtype=torch.int32, device="cpu"))
+    ctx = ForwardContext(
+        no_compile_layers={}, attn_metadata={}, slot_mapping={}, dp_metadata=dp
+    )
+    pool = MoonEPBufferPool({}, max_tokens_per_rank=128)
+    pf = MoonEPPrepareAndFinalize(
+        buffer_pool=pool,
+        max_tokens_per_rank=128,
+        num_dispatchers=4 if sharded else 2,
+        num_global_experts=32,
+    )
+    shards = dp.sp_local_sizes(2, use_ep=True) if sharded else nullcontext()
+    with (
+        override_forward_context(ctx),
+        shards,
+        pytest.raises(ValueError, match="requested 129 tokens.*limit of 128"),
+    ):
+        pf.prepare(
+            torch.zeros(local_tokens, 128, dtype=torch.bfloat16, device="cpu"),
+            torch.ones(local_tokens, 1, device="cpu"),
+            torch.zeros(local_tokens, 1, dtype=torch.int32, device="cpu"),
+            num_experts=32,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+            quant_config=_no_quant_config(),
+        )
 
 
 def moonep_modular_kernel_impl(

@@ -181,18 +181,23 @@ class MoonEPBufferPool:
         self._buffers: dict[int, Any] = {}
 
     def capacity_for(self, num_tokens: int) -> int:
-        if num_tokens >= self.max_tokens_per_rank:
-            return self.max_tokens_per_rank
+        # Check the shared request before any rank enters a collective.
+        # A local-only check would let smaller ranks proceed to dispatch.
+        if num_tokens > self.max_tokens_per_rank:
+            raise ValueError(
+                f"MoonEP requested {num_tokens} tokens per rank, "
+                f"exceeding the buffer limit of {self.max_tokens_per_rank}."
+            )
         cap = 1 << max(num_tokens - 1, 0).bit_length()
         return min(max(cap, MOONEP_MIN_DISPATCH_TOKENS), self.max_tokens_per_rank)
 
     def get(self, num_tokens: int) -> tuple[int, Any]:
         """Return `(capacity, buffer)` for the given step token count."""
-        from moonep import Buffer  # type: ignore[import-not-found]
-
         capacity = self.capacity_for(num_tokens)
         buffer = self._buffers.get(capacity)
         if buffer is None:
+            from moonep import Buffer  # type: ignore[import-not-found]
+
             buffer = Buffer(S=capacity, **self._kwargs)
             self._buffers[capacity] = buffer
         return capacity, buffer
@@ -352,16 +357,18 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             a1 = a1 * topk_weights.to(a1.dtype)
 
-        # Buffer choice must be rank-symmetric: use the max token count
-        # across DP ranks (every rank sees the same dp_metadata), falling
-        # back to the local count outside a forward context (tests).
+        # All ranks need the same capacity. MoERunner already computes the
+        # per-shard sizes on the host while its parallel context is active.
         num_tokens = a1.shape[0]
         try:
             dp_meta = get_forward_context().dp_metadata
         except AssertionError:
             dp_meta = None
         if dp_meta is not None:
-            num_tokens = int(dp_meta.num_tokens_across_dp_cpu.max())
+            if dp_meta.local_sizes is not None:
+                num_tokens = max(dp_meta.local_sizes)
+            else:
+                num_tokens = int(dp_meta.num_tokens_across_dp_cpu.max())
         capacity, self._buffer = self.buffer_pool.get(num_tokens)
 
         a1, topk_ids, topk_weights, self._num_tokens = self._pad_to_capacity(
