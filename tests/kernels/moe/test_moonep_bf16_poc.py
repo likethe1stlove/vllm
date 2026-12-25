@@ -33,6 +33,7 @@ from .parallel_utils import ProcessGroupInfo, parallel_launch
 
 if has_moonep():
     from vllm.model_executor.layers.fused_moe.prepare_finalize.moonep import (
+        MoonEPExpertTokensMetadata,
         MoonEPExpertWeightLayout,
         MoonEPPrepareAndFinalize,
         make_moonep_weight_layout,
@@ -186,7 +187,7 @@ def moonep_moe_impl(
         weight_layout,
     )
     try:
-        hidden_nvsh, _, _, _, route_weights_nvs = pf.prepare(
+        hidden_nvsh, _, meta, _, route_weights_nvs = pf.prepare(
             test_tensors.rank_tokens,
             test_tensors.topk_weights,
             test_tensors.topk,
@@ -205,8 +206,10 @@ def moonep_moe_impl(
             assert (pf.plan.experts_to_copy >= 0).any(), (
                 "no prefetch slot used despite heavy router skew"
             )
+        assert isinstance(meta, MoonEPExpertTokensMetadata)
+        assert meta.cu_seqlens is pf.cu_seqlens
         expert_out = reference_moonep_experts(
-            hidden_nvsh, route_weights_nvs, pf.cu_seqlens, weight_layout
+            hidden_nvsh, route_weights_nvs, meta.cu_seqlens, weight_layout
         )
         output = torch.empty_like(test_tensors.rank_tokens)
         pf.finalize(

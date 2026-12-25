@@ -32,6 +32,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.prepare_finalize.moonep import (
+    MoonEPExpertTokensMetadata,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -191,14 +194,16 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
             "process_weights_after_loading() not called"
         )
         assert expert_tokens_meta is not None
-        # MoonEPPrepareAndFinalize returns route weights in NvS order as the
-        # dispatched topk_weights, and per-row segment lengths as
-        # expert_tokens_meta.
         route_weights_nvs = topk_weights
         assert route_weights_nvs.dim() == 1
-        cu_seqlens = torch.cumsum(
-            expert_tokens_meta.expert_num_tokens, dim=0, dtype=torch.int32
-        )
+        if isinstance(expert_tokens_meta, MoonEPExpertTokensMetadata):
+            cu_seqlens = expert_tokens_meta.cu_seqlens
+        else:
+            # Generic callers may only supply per-segment counts.
+            assert expert_tokens_meta.expert_num_tokens is not None
+            cu_seqlens = torch.cumsum(
+                expert_tokens_meta.expert_num_tokens, dim=0, dtype=torch.int32
+            )
 
         assert cu_seqlens.numel() == w1.size(0)
 

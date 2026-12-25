@@ -29,6 +29,7 @@ PoC limitations:
   `TopKWeightAndReduceNoOP`.
 """
 
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import torch
@@ -46,6 +47,13 @@ MOONEP_DEFAULT_TOKEN_PADDING = 128
 MOONEP_DEFAULT_NUM_SMS = 32
 # MoonEP's weight-prefetch kernel tiles hidden and intermediate dims by 128.
 MOONEP_WEIGHT_TILE = 128
+
+
+@dataclass(slots=True, kw_only=True)
+class MoonEPExpertTokensMetadata(mk.ExpertTokensMetadata):
+    """Dispatch segment ends, including empty experts and prefetch slots."""
+
+    cu_seqlens: torch.Tensor
 
 
 class MoonEPExpertWeightLayout(NamedTuple):
@@ -389,14 +397,11 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             full_down_weight=weight_layout.full_down_weight,
         )
 
-        # Segment sizes per [E+B] weight row. NOTE: this is per *row*, not
-        # per local expert, and NvS rows are expert-grouped rather than
-        # token-major — only MoonEP-aware expert implementations can consume
-        # this activation layout.
-        expert_num_tokens = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
-        expert_tokens_meta = mk.ExpertTokensMetadata(
-            expert_num_tokens=expert_num_tokens,
+        # The grouped GEMMs consume the same cumulative offsets as dispatch.
+        expert_tokens_meta = MoonEPExpertTokensMetadata(
+            expert_num_tokens=None,
             expert_num_tokens_cpu=None,
+            cu_seqlens=cu_seqlens,
         )
 
         # MoonEP has no post-dispatch per-token topk ids/weights; route
