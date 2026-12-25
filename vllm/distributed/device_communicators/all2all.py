@@ -1384,7 +1384,9 @@ class MoonEPAll2AllManager(All2AllManagerBase):
         logger.debug("MoonEP all2all args %s", buffer_kwargs)
 
         def make_pool(**kw):
-            return MoonEPBufferPool(kw, max_tokens_per_rank=kw["S"])
+            return MoonEPBufferPool(
+                kw, max_tokens_per_rank=kw["S"], dp_size=self.dp_world_size
+            )
 
         handle: MoonEPBufferPool = self.handle_cache.get_or_create(
             buffer_kwargs, make_pool

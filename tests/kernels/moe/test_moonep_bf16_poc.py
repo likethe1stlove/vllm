@@ -44,6 +44,43 @@ requires_moonep = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize(
+    "dp_size,context,expected",
+    [
+        (2, "absent", (700, 700)),
+        (2, "missing_counts", (700, 700)),
+        (2, "shared_counts", (256, 256)),
+        (1, "absent", (128, 256)),
+    ],
+)
+def test_moonep_capacity_without_shared_counts(dp_size, context, expected):
+    """Uneven DP ranks must agree on a buffer even outside a forward pass."""
+    from vllm.forward_context import (
+        DPMetadata,
+        ForwardContext,
+        override_forward_context,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.moonep import (
+        MoonEPBufferPool,
+    )
+
+    pool = MoonEPBufferPool({}, max_tokens_per_rank=700, dp_size=dp_size)
+    sizes = (127, 129)
+    ctx = None
+    if context != "absent":
+        counts = None
+        if context == "shared_counts":
+            counts = DPMetadata(torch.tensor(sizes, dtype=torch.int32, device="cpu"))
+        ctx = ForwardContext(
+            no_compile_layers={}, attn_metadata={}, slot_mapping={}, dp_metadata=counts
+        )
+    with override_forward_context(ctx):
+        assert (
+            tuple(pool.capacity_for(pool.step_token_bound(t)) for t in sizes)
+            == expected
+        )
+
+
 class MulticastNotAvailableError(RuntimeError):
     pass
 

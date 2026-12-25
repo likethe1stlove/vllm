@@ -35,7 +35,7 @@ import torch
 import torch.nn.functional as F
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
@@ -175,8 +175,15 @@ class MoonEPBufferPool:
     and pick the same buffer at the same step.
     """
 
-    def __init__(self, buffer_kwargs: dict[str, Any], max_tokens_per_rank: int):
+    def __init__(
+        self,
+        buffer_kwargs: dict[str, Any],
+        max_tokens_per_rank: int,
+        *,
+        dp_size: int = 1,
+    ):
         self._kwargs = {k: v for k, v in buffer_kwargs.items() if k != "S"}
+        self.dp_size = dp_size
         self.max_tokens_per_rank = max_tokens_per_rank
         self._buffers: dict[int, Any] = {}
 
@@ -185,6 +192,16 @@ class MoonEPBufferPool:
             return self.max_tokens_per_rank
         cap = 1 << max(num_tokens - 1, 0).bit_length()
         return min(max(cap, MOONEP_MIN_DISPATCH_TOKENS), self.max_tokens_per_rank)
+
+    def step_token_bound(self, local_tokens: int) -> int:
+        """Choose the same bound on every rank before collective allocation."""
+        if is_forward_context_available():
+            dp_meta = get_forward_context().dp_metadata
+            if dp_meta is not None:
+                return int(dp_meta.num_tokens_across_dp_cpu.max())
+        # Without shared counts the local batch can differ across DP ranks.
+        # The configured limit is common to all ranks, even on an idle rank.
+        return self.max_tokens_per_rank if self.dp_size > 1 else local_tokens
 
     def get(self, num_tokens: int) -> tuple[int, Any]:
         """Return `(capacity, buffer)` for the given step token count."""
@@ -352,16 +369,7 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             a1 = a1 * topk_weights.to(a1.dtype)
 
-        # Buffer choice must be rank-symmetric: use the max token count
-        # across DP ranks (every rank sees the same dp_metadata), falling
-        # back to the local count outside a forward context (tests).
-        num_tokens = a1.shape[0]
-        try:
-            dp_meta = get_forward_context().dp_metadata
-        except AssertionError:
-            dp_meta = None
-        if dp_meta is not None:
-            num_tokens = int(dp_meta.num_tokens_across_dp_cpu.max())
+        num_tokens = self.buffer_pool.step_token_bound(a1.shape[0])
         capacity, self._buffer = self.buffer_pool.get(num_tokens)
 
         a1, topk_ids, topk_weights, self._num_tokens = self._pad_to_capacity(
