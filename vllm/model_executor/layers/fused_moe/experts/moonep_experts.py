@@ -206,8 +206,11 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
         up = moonep_grouped_gemm(
             hidden_states, self._weight_layout.full_up_weight, cu_seqlens
         )
-        act = torch.nn.functional.silu(gate)
+        # The gate GEMM owns its output. Reuse it for the activation and
+        # release the up projection before allocating the down projection.
+        act = torch.nn.functional.silu(gate, inplace=True)
         act.mul_(up)
+        del up
         if not apply_router_weight_on_input:
             # Input-weighted routing (top-1, e.g. Llama 4) was already
             # applied to the activations by prepare(), before dispatch.
