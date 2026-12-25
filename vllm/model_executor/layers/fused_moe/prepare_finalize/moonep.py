@@ -297,6 +297,8 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         capacity: int,
+        *,
+        apply_router_weight_on_input: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         num_tokens = a1.shape[0]
         if num_tokens > capacity:
@@ -304,7 +306,6 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 f"MoonEP static buffer capacity exceeded: {num_tokens} tokens "
                 f"> S={capacity}."
             )
-        a1 = a1.contiguous()
         topk_ids = topk_ids.to(dtype=torch.int32)
         topk_weights = topk_weights.to(dtype=torch.float32)
         # MoonEP's planner has no sentinel for invalid expert ids, so map
@@ -316,6 +317,11 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         topk_weights = torch.where(
             invalid, torch.zeros_like(topk_weights), topk_weights
         ).contiguous()
+        if apply_router_weight_on_input:
+            # Input-weighted experts skip output weighting. Mask invalid
+            # routes before scaling so they cannot run expert 0 on real data.
+            a1 = a1 * topk_weights.to(a1.dtype)
+        a1 = a1.contiguous()
         topk_ids = topk_ids.contiguous()
         if num_tokens == capacity:
             return a1, topk_ids, topk_weights, num_tokens
@@ -350,7 +356,6 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             assert topk_ids.size(1) == 1, (
                 "apply_router_weight_on_input requires top-1 routing"
             )
-            a1 = a1 * topk_weights.to(a1.dtype)
 
         # Buffer choice must be rank-symmetric: use the max token count
         # across DP ranks (every rank sees the same dp_metadata), falling
@@ -365,7 +370,11 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         capacity, self._buffer = self.buffer_pool.get(num_tokens)
 
         a1, topk_ids, topk_weights, self._num_tokens = self._pad_to_capacity(
-            a1, topk_ids, topk_weights, capacity
+            a1,
+            topk_ids,
+            topk_weights,
+            capacity,
+            apply_router_weight_on_input=apply_router_weight_on_input,
         )
         tokens_per_expert = torch.bincount(
             topk_ids.reshape(-1).to(dtype=torch.int64),

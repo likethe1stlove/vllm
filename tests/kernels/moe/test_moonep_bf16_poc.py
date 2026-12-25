@@ -85,7 +85,14 @@ class TestTensors:
             + expert_bias
         )
         topk_weights, topk = torch.topk(logits, config.topk, dim=-1)
-        topk_weights = torch.softmax(topk_weights, dim=-1)
+        if config.apply_router_weight_on_input:
+            # Top-1 softmax is always 1 and hides missing or double weighting.
+            topk_weights = torch.sigmoid(topk_weights)
+            topk[0] = -1
+            topk_weights[0] = 0.5  # Invalid ID with a nonzero incoming weight.
+            topk_weights[1::2] = 0.25
+        else:
+            topk_weights = torch.softmax(topk_weights, dim=-1)
         return TestTensors(
             rank_tokens=rank_tokens,
             topk=topk.to(dtype=torch.int64),
@@ -322,6 +329,13 @@ def _moonep_moe(
         )
         impl = moonep_modular_kernel_impl if use_modular_kernel else moonep_moe_impl
         moonep_combined = impl(pg, pgi, test_tensors, w1, w2, num_prefetch_slots)
+
+    if config.apply_router_weight_on_input:
+        assert torch.count_nonzero(moonep_combined[0]).item() == 0
+        # The absolute tolerance below can swallow a small weighted output.
+        ref = torch_combined[1:].float()
+        error = torch.linalg.vector_norm(moonep_combined[1:].float() - ref, dim=-1)
+        assert (error <= 0.03 * torch.linalg.vector_norm(ref, dim=-1)).all()
 
     torch.testing.assert_close(
         torch_combined,
